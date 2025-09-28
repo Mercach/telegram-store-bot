@@ -1,38 +1,71 @@
 import os
-import telebot
-import requests
+import hmac
+import hashlib
+from flask import Flask, request
+from telegram import Bot, Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+import threading
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-NOWPAYMENTS_KEY = os.getenv("NOWPAYMENTS_KEY")
+# ==========================
+# 🔑 Переменные окружения
+# ==========================
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+YOOMONEY_WALLET = os.getenv("YOOMONEY_WALLET")
+YOOMONEY_SECRET = os.getenv("YOOMONEY_SECRET")  # задаёшь сам в настройках приложения ЮMoney
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = Bot(BOT_TOKEN)
+app = Flask(__name__)
 
-PRODUCTS = {
-    "test_pdf": {
-        "name": "Тестовый PDF",
-        "price_usd": 1,
-        "file_path": "files/test_file.pdf"
-    }
-}
+# ==========================
+# 📌 Команда /buy
+# ==========================
+async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    amount = 100  # цена в рублях (меняй на свою)
 
-@bot.message_handler(commands=['start', 'help'])
-def start(message):
-    product = PRODUCTS['test_pdf']
-    markup = telebot.types.InlineKeyboardMarkup()
-    button = telebot.types.InlineKeyboardButton(f"Купить {product['name']} за ${product['price_usd']}", callback_data='buy_test_pdf')
-    markup.add(button)
-    bot.send_message(message.chat.id, f"Привет! Вот наш тестовый товар:\n{product['name']} - ${product['price_usd']}", reply_markup=markup)
+    # Генерация ссылки на оплату
+    pay_url = (
+        f"https://yoomoney.ru/quickpay/confirm.xml?"
+        f"receiver={YOOMONEY_WALLET}&quickpay-form=shop&targets=Оплата+доступа"
+        f"&paymentType=SB&sum={amount}&label={user_id}"
+    )
 
-@bot.callback_query_handler(func=lambda call: call.data == 'buy_test_pdf')
-def buy(call):
-    product = PRODUCTS['test_pdf']
-    bot.answer_callback_query(call.id, "Создаём платёж...")
-    bot.send_message(call.message.chat.id, f"Платёж принят. Файл: {product['file_path']}")
+    await update.message.reply_text(
+        f"💳 Для оплаты перейди по ссылке:\n{pay_url}\n\n"
+        "После подтверждения ЮMoney я сразу пришлю доступ ✅"
+    )
 
-@bot.message_handler(func=lambda m: True)
-def echo(message):
-    bot.reply_to(message, "Ты написал: " + message.text)
+# ==========================
+# 📩 Обработка уведомлений от ЮMoney
+# ==========================
+@app.route("/notify", methods=["POST"])
+def notify():
+    data = request.form.to_dict()
+
+    # Проверка подписи SHA1
+    string = "&".join([f"{k}={data[k]}" for k in sorted(data.keys()) if k != "sha1_hash"])
+    signature = hmac.new(YOOMONEY_SECRET.encode(), string.encode(), hashlib.sha1).hexdigest()
+
+    if signature == data.get("sha1_hash"):
+        user_id = data.get("label")
+        if user_id:
+            bot.send_message(chat_id=user_id, text="✅ Оплата подтверждена! Вот твой доступ 🎉")
+        return "OK"
+    else:
+        return "Invalid signature", 400
+
+# ==========================
+# 🚀 Запуск
+# ==========================
+def main():
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler("buy", buy))
+
+    # Запускаем Telegram-бота в отдельном потоке
+    threading.Thread(target=application.run_polling, daemon=True).start()
+
+    # Запускаем Flask (Railway будет слушать этот сервер)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))
 
 if __name__ == "__main__":
-    print("Бот запущен...")
-    bot.polling(none_stop=True)
+    main()
